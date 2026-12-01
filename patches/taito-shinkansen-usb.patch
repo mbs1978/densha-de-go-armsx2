@@ -1,0 +1,789 @@
+From 4f915befa367a5c357bd28162950172565cc4cda Mon Sep 17 00:00:00 2001
+From: Michael Smiley <smiley.michael78@gmail.com>
+Date: Tue, 1 Dec 2026 15:27:21 -0500
+Subject: [PATCH] android(usb): add direct UsbManager support for Taito
+ Shinkansen controller (0ae4:0005)
+
+- Add TaitoTrainUsbInput using Android UsbManager for TCPP-20011 (0ae4:0005)
+- Read 6-byte EP 0x81 reports, filter transient 0x00/0xFF between-detent values per axis, map horn pedal (< 0x80) to C, and forward directly to TrainController (Shinkansen)
+- Auto-attach TrainController (subtype 1) on USB port 1 when unassigned and preserve subtype in Settings
+- Expose TrainControlID and Shinkansen vendor control output callback in usb-train.{h,cpp} to forward 8-byte 0x40/0x09/0x0301 payloads (speedometer, ATC, door lamp, handle rumble)
+---
+ pcsx2/USB/usb-pad/usb-train.cpp               |  54 +--
+ pcsx2/USB/usb-pad/usb-train.h                 |  38 ++
+ .../android/app/src/main/cpp/native-lib.cpp   |  91 ++++
+ .../main/java/com/armsx2/config/Settings.kt   |   3 +
+ .../com/armsx2/input/TaitoTrainUsbInput.kt    | 395 ++++++++++++++++++
+ .../main/java/com/armsx2/input/UsbDevices.kt  |   3 +
+ .../com/armsx2/runtime/MainActivityRuntime.kt |   3 +
+ .../java/kr/co/iefriends/pcsx2/NativeApp.java |  15 +
+ 8 files changed, 569 insertions(+), 33 deletions(-)
+ create mode 100644 platforms/android/app/src/main/java/com/armsx2/input/TaitoTrainUsbInput.kt
+
+diff --git a/pcsx2/USB/usb-pad/usb-train.cpp b/pcsx2/USB/usb-pad/usb-train.cpp
+index d31a7f2..f9bc695 100644
+--- a/pcsx2/USB/usb-pad/usb-train.cpp
++++ b/pcsx2/USB/usb-pad/usb-train.cpp
+@@ -14,8 +14,16 @@
+ #include "USB/qemu-usb/USBinternal.h"
+ #include "USB/qemu-usb/desc.h"
+ 
++#include <atomic>
++
+ namespace usb_pad
+ {
++	static std::atomic<ShinkansenOutputCallback> s_shinkansen_output_callback{nullptr};
++
++	void SetShinkansenOutputCallback(ShinkansenOutputCallback callback)
++	{
++		s_shinkansen_output_callback.store(callback, std::memory_order_release);
++	}
+ 	const char* TrainDevice::Name() const
+ 	{
+ 		return TRANSLATE_NOOP("USB", "Train Controller");
+@@ -43,39 +51,6 @@ namespace usb_pad
+ 		return subtypes;
+ 	}
+ 
+-	enum TrainControlID
+-	{
+-		CID_TC_POWER,
+-		CID_TC_BRAKE,
+-		CID_TC_UP,
+-		CID_TC_RIGHT,
+-		CID_TC_DOWN,
+-		CID_TC_LEFT,
+-
+-		// TCPP20009 sends the buttons in this order in the relevant byte
+-		CID_TC_B,
+-		CID_TC_A,
+-		CID_TC_C,
+-		CID_TC_D,
+-		CID_TC_SELECT,
+-		CID_TC_START,
+-
+-		// Ryojouhen controller has 7 buttons, map L/R onto existing indexes.
+-		CID_TC_CAMERA,
+-		CID_TC_L = CID_TC_C,
+-		CID_TC_R = CID_TC_D,
+-
+-		// Train Mascon
+-		CID_TC_ATS = CID_TC_D,
+-		CID_TC_CLOSE = CID_TC_CAMERA,
+-		CID_TC_POWER_UP,
+-		CID_TC_POWER_DOWN,
+-		CID_TC_REVERSER_UP,
+-		CID_TC_REVERSER_DOWN,
+-
+-		BUTTONS_OFFSET = CID_TC_B,
+-	};
+-
+ 	std::span<const InputBindingInfo> TrainDevice::Bindings(u32 subtype) const
+ 	{
+ 		switch (subtype)
+@@ -172,6 +147,19 @@ namespace usb_pad
+ 	static void train_handle_control(USBDevice* dev, USBPacket* p, int request, int value,
+ 		int index, int length, uint8_t* data)
+ 	{
++		TrainDeviceState* s = USB_CONTAINER_OF(dev, TrainDeviceState, dev);
++		if (s->type == TRAIN_SHINKANSEN &&
++			request == (VendorDeviceOutRequest | 0x09) &&
++			value == 0x0301 &&
++			length == 8 &&
++			data != nullptr)
++		{
++			if (const ShinkansenOutputCallback cb = s_shinkansen_output_callback.load(std::memory_order_acquire))
++				cb(s->port, data, static_cast<size_t>(length));
++			p->actual_length = length;
++			return;
++		}
++
+ 		if (usb_desc_handle_control(dev, p, request, value, index, length, data) < 0)
+ 			p->status = USB_RET_STALL;
+ 	}
+diff --git a/pcsx2/USB/usb-pad/usb-train.h b/pcsx2/USB/usb-pad/usb-train.h
+index 2aa8279..a0739f0 100644
+--- a/pcsx2/USB/usb-pad/usb-train.h
++++ b/pcsx2/USB/usb-pad/usb-train.h
+@@ -7,6 +7,8 @@
+ #include "USB/qemu-usb/qusb.h"
+ #include "USB/qemu-usb/desc.h"
+ 
++#include <cstddef>
++
+ namespace usb_pad
+ {
+ 	enum TrainDeviceTypes
+@@ -18,6 +20,42 @@ namespace usb_pad
+ 		MASTER_CONTROLLER, // VOK-00105 or VOK-00106 with OGCW-10001 adapter
+ 	};
+ 
++	enum TrainControlID
++	{
++		CID_TC_POWER,
++		CID_TC_BRAKE,
++		CID_TC_UP,
++		CID_TC_RIGHT,
++		CID_TC_DOWN,
++		CID_TC_LEFT,
++
++		// TCPP20009 sends the buttons in this order in the relevant byte
++		CID_TC_B,
++		CID_TC_A,
++		CID_TC_C,
++		CID_TC_D,
++		CID_TC_SELECT,
++		CID_TC_START,
++
++		// Ryojouhen controller has 7 buttons, map L/R onto existing indexes.
++		CID_TC_CAMERA,
++		CID_TC_L = CID_TC_C,
++		CID_TC_R = CID_TC_D,
++
++		// Train Mascon
++		CID_TC_ATS = CID_TC_D,
++		CID_TC_CLOSE = CID_TC_CAMERA,
++		CID_TC_POWER_UP,
++		CID_TC_POWER_DOWN,
++		CID_TC_REVERSER_UP,
++		CID_TC_REVERSER_DOWN,
++
++		BUTTONS_OFFSET = CID_TC_B,
++	};
++
++	using ShinkansenOutputCallback = void (*)(u32 port, const u8* data, size_t length);
++	void SetShinkansenOutputCallback(ShinkansenOutputCallback callback);
++
+ 	class TrainDevice final : public DeviceProxy
+ 	{
+ 	public:
+diff --git a/platforms/android/app/src/main/cpp/native-lib.cpp b/platforms/android/app/src/main/cpp/native-lib.cpp
+index 6bfc253..055ad54 100644
+--- a/platforms/android/app/src/main/cpp/native-lib.cpp
++++ b/platforms/android/app/src/main/cpp/native-lib.cpp
+@@ -53,6 +53,7 @@
+ #include "USB/USB.h"
+ #include "USB/deviceproxy.h"
+ #include "USB/usb-mic/audiodev-oboe.h" // Android microphone capture (Audio settings, Microphone)
++#include "USB/usb-pad/usb-train.h"
+ #include "DEV9/ACJV.h"
+ #include "DEV9/ACSRAM.h"
+ #include "common/ARCADE.h"
+@@ -199,6 +200,8 @@ static JavaVM*    s_jvm              = nullptr;
+ static jclass     s_NativeApp_class  = nullptr;  // GlobalRef
+ static jmethodID  s_vmSetPaused_mid  = nullptr;
+ static jmethodID  s_onPadRumble_mid  = nullptr;
++static jmethodID  s_onTrainControlOutput_mid = nullptr;
++static void OnShinkansenOutput(u32 port, const u8* data, size_t length);
+ static jmethodID  s_playSound_mid    = nullptr;
+ static jmethodID  s_onAutoTuneCommitted_mid = nullptr;
+ static jmethodID  s_onAutoTuneDisplayScale_mid = nullptr;
+@@ -452,6 +455,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_initialize(JNIEnv *env, jclass clazz,
+         env->DeleteLocalRef(local);
+         s_vmSetPaused_mid = env->GetStaticMethodID(s_NativeApp_class, "vmSetPaused", "(Z)V");
+         s_onPadRumble_mid = env->GetStaticMethodID(s_NativeApp_class, "onPadRumble", "(III)V");
++        s_onTrainControlOutput_mid = env->GetStaticMethodID(s_NativeApp_class, "onTrainControlOutput", "(III)V");
+         s_playSound_mid   = env->GetStaticMethodID(s_NativeApp_class, "playSound", "(Ljava/lang/String;)V");
+         s_onAutoTuneCommitted_mid = env->GetStaticMethodID(s_NativeApp_class, "onAutoTuneCommitted",
+             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+@@ -487,6 +491,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_initialize(JNIEnv *env, jclass clazz,
+     g_android_before_game_settings_load = &AndroidWriteStagedGameIni;
+     AutoTune::g_on_committed = &AndroidOnAutoTuneCommitted;
+     AutoTune::g_display_scaler = &s_android_display_scaler;
++    usb_pad::SetShinkansenOutputCallback(&OnShinkansenOutput);
+     EmuFolders::AppRoot = _szPath;
+     EmuFolders::DataRoot = _szPath;
+     EmuFolders::SetResourcesDirectory();
+@@ -2997,6 +3002,41 @@ Java_kr_co_iefriends_pcsx2_NativeApp_usbLightgunButton(JNIEnv*, jclass, jint por
+         (pressed == JNI_TRUE) ? 1.0f : 0.0f);
+ }
+ 
++extern "C"
++JNIEXPORT void JNICALL
++Java_kr_co_iefriends_pcsx2_NativeApp_usbTrainSetInput(JNIEnv*, jclass, jint port,
++                                                      jint brake, jint power,
++                                                      jint hat, jint buttons) {
++    if (!VMManager::HasValidVM() || port < 0 || port > 1)
++        return;
++    std::lock_guard<std::mutex> lk(s_pad_mutex);
++    const u32 uport = static_cast<u32>(port);
++    const char* dev_name = USB::DeviceTypeIndexToName(EmuConfig.USB.Ports[uport].DeviceType);
++    if (!dev_name || std::strcmp(dev_name, "TrainController") != 0)
++        return;
++
++    const float brake_f = static_cast<float>(std::clamp(static_cast<int>(brake), 0, 255)) / 255.0f;
++    const float power_f = static_cast<float>(std::clamp(static_cast<int>(power), 0, 255)) / 255.0f;
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_BRAKE, brake_f);
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_POWER, power_f);
++
++    const bool up    = (hat == 7 || hat == 0 || hat == 1);
++    const bool right = (hat == 1 || hat == 2 || hat == 3);
++    const bool down  = (hat == 3 || hat == 4 || hat == 5);
++    const bool left  = (hat == 5 || hat == 6 || hat == 7);
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_UP,    up    ? 1.0f : 0.0f);
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_RIGHT, right ? 1.0f : 0.0f);
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_DOWN,  down  ? 1.0f : 0.0f);
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_LEFT,  left  ? 1.0f : 0.0f);
++
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_D,      (buttons & 0x01) ? 1.0f : 0.0f);
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_C,      (buttons & 0x02) ? 1.0f : 0.0f);
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_B,      (buttons & 0x04) ? 1.0f : 0.0f);
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_A,      (buttons & 0x08) ? 1.0f : 0.0f);
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_SELECT, (buttons & 0x10) ? 1.0f : 0.0f);
++    USB::SetDeviceBindValue(uport, usb_pad::CID_TC_START,  (buttons & 0x20) ? 1.0f : 0.0f);
++}
++
+ // Where the frontend found the files an .acgame names (its ELF, media image and SRAM file); taken by
+ // the next runVMThread. See VMBootParameters::arcade_*.
+ static std::mutex s_arcade_launch_mutex;
+@@ -7277,6 +7317,57 @@ void Native::onPadRumble(int pad, int largeMotor, int smallMotor) {
+     if (attached) s_jvm->DetachCurrentThread();
+ }
+ 
++static std::mutex s_train_output_mutex;
++static u64 s_last_train_output[2] = {};
++static bool s_last_train_output_valid[2] = {};
++
++extern "C"
++JNIEXPORT void JNICALL
++Java_kr_co_iefriends_pcsx2_NativeApp_usbTrainResetOutputCache(JNIEnv*, jclass) {
++    std::lock_guard<std::mutex> lk(s_train_output_mutex);
++    s_last_train_output_valid[0] = false;
++    s_last_train_output_valid[1] = false;
++}
++
++static void OnShinkansenOutput(u32 port, const u8* data, size_t length) {
++    if (port > 1 || !data || length < 8) return;
++    if (!s_jvm || !s_NativeApp_class || !s_onTrainControlOutput_mid) return;
++
++    const u32 word0 = static_cast<u32>(data[0]) |
++                      (static_cast<u32>(data[1]) << 8) |
++                      (static_cast<u32>(data[2]) << 16) |
++                      (static_cast<u32>(data[3]) << 24);
++    const u32 word1 = static_cast<u32>(data[4]) |
++                      (static_cast<u32>(data[5]) << 8) |
++                      (static_cast<u32>(data[6]) << 16) |
++                      (static_cast<u32>(data[7]) << 24);
++    const u64 packed = static_cast<u64>(word0) | (static_cast<u64>(word1) << 32);
++    {
++        std::lock_guard<std::mutex> lk(s_train_output_mutex);
++        if (s_last_train_output_valid[port] && s_last_train_output[port] == packed)
++            return;
++        s_last_train_output[port] = packed;
++        s_last_train_output_valid[port] = true;
++    }
++
++    JNIEnv* env = nullptr;
++    bool attached = false;
++    const int status = s_jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
++    if (status == JNI_EDETACHED) {
++        if (s_jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
++        attached = true;
++    } else if (status != JNI_OK) {
++        return;
++    }
++
++    env->CallStaticVoidMethod(s_NativeApp_class, s_onTrainControlOutput_mid,
++                              static_cast<jint>(port),
++                              static_cast<jint>(word0),
++                              static_cast<jint>(word1));
++
++    if (attached) s_jvm->DetachCurrentThread();
++}
++
+ // Auto-tune has moved one setting into this game's settings file. The app regenerates that file from its own
+ // copy of the per-game settings (config.game.<key>), wiping the keys it owns, so a value that is only in the file
+ // would be gone the next time the app writes it. Hands the key to the app, which writes it into its copy.
+diff --git a/platforms/android/app/src/main/java/com/armsx2/config/Settings.kt b/platforms/android/app/src/main/java/com/armsx2/config/Settings.kt
+index cd5f238..9a58876 100644
+--- a/platforms/android/app/src/main/java/com/armsx2/config/Settings.kt
++++ b/platforms/android/app/src/main/java/com/armsx2/config/Settings.kt
+@@ -1200,6 +1200,9 @@ data class Settings(
+             // would turn the setting on again.
+             val picked = com.armsx2.input.UsbDevices.storedType(0)
+             put("USB1", "Type", "string", if (picked == "singstar") com.armsx2.input.UsbDevices.NONE else picked)
++            if (picked == "TrainController") {
++                put("USB1", "TrainController_subtype", "int", com.armsx2.input.UsbDevices.storedSubtype(0).toString())
++            }
+         }
+         // Recompiler enables. Picked up by VMManager::ApplySettings →
+         // SysCpuProviderPack rebind. Toggling these on a running VM swaps
+diff --git a/platforms/android/app/src/main/java/com/armsx2/input/TaitoTrainUsbInput.kt b/platforms/android/app/src/main/java/com/armsx2/input/TaitoTrainUsbInput.kt
+new file mode 100644
+index 0000000..1eed1e1
+--- /dev/null
++++ b/platforms/android/app/src/main/java/com/armsx2/input/TaitoTrainUsbInput.kt
+@@ -0,0 +1,395 @@
++package com.armsx2.input
++
++import android.app.PendingIntent
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.content.IntentFilter
++import android.hardware.usb.UsbConstants
++import android.hardware.usb.UsbDevice
++import android.hardware.usb.UsbDeviceConnection
++import android.hardware.usb.UsbEndpoint
++import android.hardware.usb.UsbInterface
++import android.hardware.usb.UsbManager
++import android.hardware.usb.UsbRequest
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.util.Log
++import com.armsx2.runtime.MainActivityRuntime
++import kr.co.iefriends.pcsx2.NativeApp
++import java.nio.ByteBuffer
++import java.util.concurrent.TimeoutException
++
++/**
++ * Direct Android UsbManager driver for the Taito Densha de Go! Shinkansen Controller
++ * (TCPP-20011, USB ID 0ae4:0005, TAITO_DENSYA_CON_T02).
++ *
++ * The controller exposes a Vendor-Specific device class and a HID interface with no HID
++ * report descriptor (wTotalLength = 25), so Android/Linux usbhid never exposes it as a
++ * standard gamepad. Claiming the interface over UsbManager lets us:
++ *   1. Read 6-byte interrupt IN reports from EP 0x81 without root.
++ *   2. Filter transient 0x00 / 0xFF between-detent values per axis so notches never jump.
++ *   3. Map the horn pedal (byte[2] < 0x80) onto C and forward directly to TrainController.
++ *   4. Forward 8-byte 0x40 / 0x09 / 0x0301 control transfers (speedometer, ATC, door lamp,
++ *      handle rumble) back to the physical controller.
++ */
++object TaitoTrainUsbInput {
++    private const val TAG = "ARMSX2TaitoTrain"
++
++    private const val VENDOR_TAITO = 0x0AE4
++    private const val PRODUCT_SHINKANSEN = 0x0005
++    private const val TRAIN_DEVICE_TYPE = "TrainController"
++    private const val SUBTYPE_SHINKANSEN = 1
++
++    private const val REPORT_SIZE = 6
++    private const val INITIAL_BRAKE = 0x1C // NB
++    private const val INITIAL_POWER = 0x12 // N
++    private const val INITIAL_HAT = 8      // center
++
++    private const val ACTION_PERMISSION = "com.armsx2.action.USB_TAITO_TRAIN_PERMISSION"
++
++    private val main = Handler(Looper.getMainLooper())
++
++    @Volatile private var session: Session? = null
++    private val skipped = mutableSetOf<String>()
++    private var permissionPending: String? = null
++    private var receiver: BroadcastReceiver? = null
++    private var appContext: Context? = null
++
++    fun start(ctx: Context) {
++        val app = ctx.applicationContext
++        appContext = app
++        if (receiver == null) {
++            val r = object : BroadcastReceiver() {
++                override fun onReceive(context: Context, intent: Intent) {
++                    when (intent.action) {
++                        ACTION_PERMISSION -> {
++                            val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
++                            val name = device?.deviceName ?: permissionPending
++                            if (name == permissionPending) permissionPending = null
++                            if (name != null && !intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
++                                skipped.add(name)
++                            }
++                            refresh(app)
++                        }
++                        UsbManager.ACTION_USB_DEVICE_ATTACHED -> refresh(app)
++                        UsbManager.ACTION_USB_DEVICE_DETACHED -> {
++                            val gone = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
++                            if (gone != null) {
++                                skipped.remove(gone.deviceName)
++                                if (gone.deviceName == permissionPending) permissionPending = null
++                                if (gone.deviceName == session?.deviceName) closeSession()
++                            } else {
++                                closeSession()
++                            }
++                            refresh(app)
++                        }
++                    }
++                }
++            }
++            val filter = IntentFilter().apply {
++                addAction(ACTION_PERMISSION)
++                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
++                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
++            }
++            runCatching {
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                    app.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
++                } else {
++                    @Suppress("UnspecifiedRegisterReceiverFlag")
++                    app.registerReceiver(r, filter)
++                }
++                receiver = r
++            }
++        }
++        refresh(app)
++    }
++
++    fun stop() {
++        closeSession()
++        skipped.clear()
++        permissionPending = null
++        receiver?.let { r -> runCatching { appContext?.unregisterReceiver(r) } }
++        receiver = null
++    }
++
++    /** Called once NativeApp.initializeOnce and UsbDevices.applyAtBoot have finished. */
++    fun onNativeReady() {
++        if (session != null) ensureTrainControllerAttached()
++    }
++
++    /** Called from NativeApp.onTrainControlOutput on the IOP thread (must not block or throw). */
++    fun onOutputReport(port: Int, word0: Int, word1: Int) {
++        val current = session ?: return
++        if (port != targetPort()) return
++        current.queueOutput(word0, word1)
++    }
++
++    private fun targetPort(): Int = when {
++        UsbDevices.portType[0].value == TRAIN_DEVICE_TYPE -> 0
++        UsbDevices.portType[1].value == TRAIN_DEVICE_TYPE -> 1
++        else -> 0
++    }
++
++    private fun ensureTrainControllerAttached() {
++        main.post {
++            if (!MainActivityRuntime.nativeReady.value) return@post
++            if (UsbDevices.portType[0].value != TRAIN_DEVICE_TYPE &&
++                UsbDevices.portType[1].value != TRAIN_DEVICE_TYPE &&
++                UsbDevices.portType[0].value == UsbDevices.NONE
++            ) {
++                UsbDevices.setType(0, TRAIN_DEVICE_TYPE)
++                UsbDevices.setSubtype(0, SUBTYPE_SHINKANSEN)
++                Log.i(TAG, "Auto-attached TrainController (Shinkansen) on USB port 1")
++            }
++        }
++    }
++
++    private fun closeSession() {
++        val current = session ?: return
++        session = null
++        current.stop()
++    }
++
++    private fun refresh(ctx: Context) {
++        val usb = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
++        val devices = usb.deviceList.values.filter {
++            it.vendorId == VENDOR_TAITO && it.productId == PRODUCT_SHINKANSEN
++        }
++        val names = devices.mapTo(mutableSetOf()) { it.deviceName }
++        session?.let { if (it.deviceName !in names) closeSession() }
++        skipped.retainAll(names)
++        if (permissionPending !in names) permissionPending = null
++
++        val device = devices.minByOrNull { it.deviceId } ?: return
++        val name = device.deviceName
++        if (session?.deviceName == name || name in skipped || permissionPending != null) return
++
++        if (!usb.hasPermission(device)) {
++            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
++            val intent = PendingIntent.getBroadcast(
++                ctx, device.deviceId, Intent(ACTION_PERMISSION).setPackage(ctx.packageName), flags,
++            )
++            permissionPending = name
++            if (runCatching { usb.requestPermission(device, intent) }.isFailure) {
++                permissionPending = null
++                skipped.add(name)
++            }
++            return
++        }
++
++        val opened = openSession(usb, device)
++        if (opened == null) {
++            skipped.add(name)
++            Log.w(TAG, "Failed to open Taito Shinkansen Controller at $name")
++            return
++        }
++        session = opened
++        if (MainActivityRuntime.nativeReady.value) {
++            runCatching { NativeApp.usbTrainResetOutputCache() }
++            ensureTrainControllerAttached()
++        }
++        opened.start()
++        Log.i(TAG, "Connected Taito Shinkansen Controller (${device.productName ?: name})")
++    }
++
++    private fun openSession(usb: UsbManager, device: UsbDevice): Session? {
++        if (device.interfaceCount == 0) return null
++        val iface = (0 until device.interfaceCount).asSequence().map(device::getInterface)
++            .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_HID }
++            ?: device.getInterface(0)
++        val endpoint = (0 until iface.endpointCount).asSequence().map(iface::getEndpoint)
++            .firstOrNull {
++                it.direction == UsbConstants.USB_DIR_IN && it.type == UsbConstants.USB_ENDPOINT_XFER_INT
++            } ?: return null
++
++        val connection = usb.openDevice(device) ?: return null
++        val request = UsbRequest()
++        var opened = false
++        try {
++            if (!connection.claimInterface(iface, true)) return null
++            if (!request.initialize(connection, endpoint)) return null
++            val created = Session(device.deviceName, connection, iface, request, endpoint)
++            opened = true
++            return created
++        } finally {
++            if (!opened) {
++                runCatching { request.close() }
++                runCatching { connection.releaseInterface(iface) }
++                connection.close()
++            }
++        }
++    }
++
++    private class Session(
++        val deviceName: String,
++        private val connection: UsbDeviceConnection,
++        private val iface: UsbInterface,
++        private val request: UsbRequest,
++        endpoint: UsbEndpoint,
++    ) {
++        private val buffer = ByteBuffer.allocateDirect(maxOf(REPORT_SIZE, endpoint.maxPacketSize))
++        private val report = ByteArray(REPORT_SIZE)
++        @Volatile private var active = true
++
++        private val outputLock = Object()
++        private var pendingWord0 = 0
++        private var pendingWord1 = 0
++        private var hasPendingOutput = false
++
++        private var lastValidBrake = INITIAL_BRAKE
++        private var lastValidPower = INITIAL_POWER
++
++        private var sentPort = -1
++        private var sentBrake = -1
++        private var sentPower = -1
++        private var sentHat = -1
++        private var sentButtons = -1
++
++        fun start() {
++            Thread(::readLoop, "taito-train-usb-in").apply { isDaemon = true; start() }
++            Thread(::writeLoop, "taito-train-usb-out").apply { isDaemon = true; start() }
++        }
++
++        fun queueOutput(word0: Int, word1: Int) {
++            if (!active) return
++            synchronized(outputLock) {
++                pendingWord0 = word0
++                pendingWord1 = word1
++                hasPendingOutput = true
++                outputLock.notifyAll()
++            }
++        }
++
++        private fun readLoop() {
++            try {
++                while (active) {
++                    if (!queueRequest()) break
++                    val completed = waitForReport() ?: break
++                    if (completed !== request) break
++                    val size = buffer.position()
++                    if (size >= REPORT_SIZE) {
++                        buffer.flip()
++                        buffer.get(report)
++                        processReport(report)
++                    }
++                }
++            } catch (error: RuntimeException) {
++                if (active) Log.w(TAG, "Taito train input reader stopped", error)
++            } finally {
++                stop()
++                runCatching { request.close() }
++                main.post {
++                    if (session === this@Session) {
++                        session = null
++                        appContext?.let(::refresh)
++                    }
++                }
++            }
++        }
++
++        private fun waitForReport(): UsbRequest? {
++            while (active) {
++                try {
++                    return connection.requestWait(250)
++                } catch (_: TimeoutException) {
++                    // Keep the same interrupt UsbRequest queued until a report arrives or stop() runs.
++                }
++            }
++            return null
++        }
++
++        @Synchronized
++        private fun queueRequest(): Boolean {
++            if (!active) return false
++            buffer.clear()
++            return request.queue(buffer)
++        }
++
++        private fun processReport(bytes: ByteArray) {
++            val rawBrake = bytes[0].toInt() and 0xFF
++            val rawPower = bytes[1].toInt() and 0xFF
++            val rawHorn = bytes[2].toInt() and 0xFF
++            val rawHat = bytes[3].toInt() and 0xFF
++            val rawButtons = bytes[4].toInt() and 0xFF
++
++            // Hold the last valid notch per axis: 0x00 occurs at power-on scan and 0xFF between detents.
++            if (rawBrake != 0x00 && rawBrake != 0xFF) lastValidBrake = rawBrake
++            if (rawPower != 0x00 && rawPower != 0xFF) lastValidPower = rawPower
++
++            // Map horn pedal (byte[2] < 0x80) onto button C (bit 0x02).
++            val buttons = (rawButtons and 0x3F) or if (rawHorn < 0x80) 0x02 else 0
++            val hat = if (rawHat in 0..8) rawHat else INITIAL_HAT
++
++            if (!MainActivityRuntime.nativeReady.value) return
++            val port = targetPort()
++            if (port == sentPort &&
++                lastValidBrake == sentBrake &&
++                lastValidPower == sentPower &&
++                hat == sentHat &&
++                buttons == sentButtons
++            ) {
++                return
++            }
++
++            sentPort = port
++            sentBrake = lastValidBrake
++            sentPower = lastValidPower
++            sentHat = hat
++            sentButtons = buttons
++
++            NativeApp.usbTrainSetInput(port, lastValidBrake, lastValidPower, hat, buttons)
++        }
++
++        private fun writeLoop() {
++            val payload = ByteArray(8)
++            while (active) {
++                var w0: Int
++                var w1: Int
++                synchronized(outputLock) {
++                    while (active && !hasPendingOutput) {
++                        runCatching { outputLock.wait(500) }
++                    }
++                    if (!active) return
++                    w0 = pendingWord0
++                    w1 = pendingWord1
++                    hasPendingOutput = false
++                }
++                packPayload(w0, w1, payload)
++                sendControl(payload)
++            }
++        }
++
++        private fun sendControl(payload: ByteArray): Int = runCatching {
++            connection.controlTransfer(0x40, 0x09, 0x0301, 0x0000, payload, payload.size, 250)
++        }.getOrDefault(-1)
++
++        @Synchronized
++        fun stop() {
++            if (!active) return
++            active = false
++            synchronized(outputLock) { outputLock.notifyAll() }
++            if (MainActivityRuntime.nativeReady.value && sentPort >= 0) {
++                runCatching {
++                    NativeApp.usbTrainSetInput(sentPort, INITIAL_BRAKE, INITIAL_POWER, INITIAL_HAT, 0)
++                }
++            }
++            sendControl(ByteArray(8))
++            runCatching { request.cancel() }
++            runCatching { connection.releaseInterface(iface) }
++            runCatching { connection.close() }
++        }
++    }
++
++    private fun packPayload(word0: Int, word1: Int, out: ByteArray) {
++        out[0] = (word0 and 0xFF).toByte()
++        out[1] = ((word0 ushr 8) and 0xFF).toByte()
++        out[2] = ((word0 ushr 16) and 0xFF).toByte()
++        out[3] = ((word0 ushr 24) and 0xFF).toByte()
++        out[4] = (word1 and 0xFF).toByte()
++        out[5] = ((word1 ushr 8) and 0xFF).toByte()
++        out[6] = ((word1 ushr 16) and 0xFF).toByte()
++        out[7] = ((word1 ushr 24) and 0xFF).toByte()
++    }
++}
+diff --git a/platforms/android/app/src/main/java/com/armsx2/input/UsbDevices.kt b/platforms/android/app/src/main/java/com/armsx2/input/UsbDevices.kt
+index e4297fe..4ff67c0 100644
+--- a/platforms/android/app/src/main/java/com/armsx2/input/UsbDevices.kt
++++ b/platforms/android/app/src/main/java/com/armsx2/input/UsbDevices.kt
+@@ -70,6 +70,9 @@ object UsbDevices {
+     fun storedType(port: Int): String =
+         runCatching { MainActivityRuntime.prefs.getString(KEY_TYPE.format(port), NONE) }.getOrNull() ?: NONE
+ 
++    fun storedSubtype(port: Int): Int =
++        runCatching { MainActivityRuntime.prefs.getInt(KEY_SUB.format(port), 0) }.getOrDefault(0)
++
+     fun load() {
+         for (p in 0..1) {
+             portType[p].value =
+diff --git a/platforms/android/app/src/main/java/com/armsx2/runtime/MainActivityRuntime.kt b/platforms/android/app/src/main/java/com/armsx2/runtime/MainActivityRuntime.kt
+index 2af88ae..a752479 100644
+--- a/platforms/android/app/src/main/java/com/armsx2/runtime/MainActivityRuntime.kt
++++ b/platforms/android/app/src/main/java/com/armsx2/runtime/MainActivityRuntime.kt
+@@ -2469,6 +2469,7 @@ open class MainActivityRuntime : ComponentActivity() {
+                 com.armsx2.input.UsbDevices.load()
+                 com.armsx2.input.Lightgun.load()
+                 com.armsx2.input.UsbDevices.applyAtBoot()
++                com.armsx2.input.TaitoTrainUsbInput.onNativeReady()
+             }
+             // The Overlay tab's switch for the free-software notice at game start (#453).
+             runCatching { NativeApp.setFreeSoftwareNotice(prefs.getBoolean("ui.freeSoftwareNotice", true)) }
+@@ -2808,6 +2809,7 @@ open class MainActivityRuntime : ComponentActivity() {
+         // slot routing (2 vs 8 slots) is correct from the first controller event.
+         com.armsx2.input.PadRouter.multitapEnabled = ControllerMappings.multitapEnabled()
+         com.armsx2.input.UsbRumble.start(this)
++        com.armsx2.input.TaitoTrainUsbInput.start(this)
+         // #394: watch for controller unplug / re-enumeration so a departed pad frees its slot (see
+         // inputDeviceListener). Registered until onDestroy so a sleep/wake remove is caught even
+         // while the activity is paused.
+@@ -6348,6 +6350,7 @@ open class MainActivityRuntime : ComponentActivity() {
+         }
+         // Real finish only — a configuration recreate must NOT tear the second-display panel
+         // down (it would flicker away and rebuild on every rotation/density change).
++        runCatching { com.armsx2.input.TaitoTrainUsbInput.stop() }
+         runCatching { com.armsx2.SecondScreen.release(applicationContext) }
+         NativeApp.shutdown()
+         // The game was stopped by the app's own exit. The VM thread's own clear races the kill
+diff --git a/platforms/android/app/src/main/java/kr/co/iefriends/pcsx2/NativeApp.java b/platforms/android/app/src/main/java/kr/co/iefriends/pcsx2/NativeApp.java
+index 559e134..e2e1a75 100644
+--- a/platforms/android/app/src/main/java/kr/co/iefriends/pcsx2/NativeApp.java
++++ b/platforms/android/app/src/main/java/kr/co/iefriends/pcsx2/NativeApp.java
+@@ -297,6 +297,12 @@ public class NativeApp {
+ 	/** Press/release one GUNCON_* binding on a port. */
+ 	public static native void usbLightgunButton(int port, int bind, boolean pressed);
+ 
++	/** Forward filtered Taito Shinkansen Controller (TCPP-20011) input to TrainController. */
++	public static native void usbTrainSetInput(int port, int brake, int power, int hat, int buttons);
++
++	/** Reset native-side deduplication for TrainController Shinkansen output reports. */
++	public static native void usbTrainResetOutputCache();
++
+ 	/** Cabinet controls, from the core's JVS_MODE (pcsx2/DEV9/ACJV.h). */
+ 	public static final int ARCADE_MODE_GENERIC = 0;
+ 	public static final int ARCADE_MODE_LIGHTGUN = 1;
+@@ -665,6 +671,15 @@ public class NativeApp {
+ 		}
+ 	}
+ 
++	/** Called from native (IOP thread) when TrainController (Shinkansen) receives an 8-byte
++	 *  vendor control output transfer (0x40 / 0x09 / 0x0301) for LEDs, door lamp, and rumble. */
++	public static void onTrainControlOutput(int port, int word0, int word1) {
++		try {
++			com.armsx2.input.TaitoTrainUsbInput.INSTANCE.onOutputReport(port, word0, word1);
++		} catch (Throwable ignored) {
++		}
++	}
++
+ 	// Remote play, host: set while a friend plays as player 2 over a stream (RemotePlayHost), and that
+ 	// player's motors as the game last set them, (large << 8) | small, read every 30 ms and sent on.
+ 	public static volatile boolean sRemotePlayer2 = false;
+-- 
+2.56.0
+

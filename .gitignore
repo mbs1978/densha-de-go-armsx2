@@ -1,0 +1,8 @@
+# Local ARMSX2 checkout & build outputs (apply patches/taito-shinkansen-usb.patch onto ARMSX2/ARMSX2)
+ARMSX2/
+dist/
+*.apk
+*.aab
+*.keystore
+*.jks
+.DS_Store
